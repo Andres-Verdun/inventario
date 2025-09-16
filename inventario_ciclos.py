@@ -7,7 +7,7 @@ Inventario escolar (ciclos por grado) + Editorial + Buscar/Ver/Editar/Borrar
 - Menú:
     1) Agregar
     2) Listar
-    3) Buscar (ver detalles / editar / borrar)
+    3) Buscar (por palabra o ID) -> ver detalles / editar / borrar
     4) Exportar CSV
     5) Salir
 
@@ -15,9 +15,10 @@ Requisitos: pip install openpyxl
 """
 import re
 import csv
+import unicodedata
 import datetime as dt
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any
 
 from openpyxl import Workbook, load_workbook
 
@@ -32,6 +33,52 @@ COLS = [
     "Ciclo",
     "Fecha de alta",
 ]
+
+# ---------- Utilidades de texto (normalización para búsquedas) ----------
+
+
+def _strip_accents(s: str) -> str:
+    """Elimina tildes/diacríticos: á->a, é->e, ñ se mantiene como ñ (también normalizada)."""
+    nf = unicodedata.normalize("NFD", s)
+    return "".join(ch for ch in nf if unicodedata.category(ch) != "Mn")
+
+
+def normalize_token(s: str) -> str:
+    """
+    Normaliza texto para comparar:
+    - minúsculas
+    - sin acentos
+    - recorte de espacios
+    - si termina en 's', también matchea sin la 's' (plural simple)
+    """
+    if not s:
+        return ""
+    s = _strip_accents(s.strip().lower())
+    return s
+
+
+def token_variants(s: str) -> List[str]:
+    """Devuelve variantes simples para cubrir plural 's' al final."""
+    base = normalize_token(s)
+    out = [base]
+    if base.endswith("s") and len(base) > 1:
+        out.append(base[:-1])
+    return list(dict.fromkeys(out))  # sin duplicados
+
+
+def text_matches(haystack: str, needle: str) -> bool:
+    """
+    Coincidencia flexible: needle contra haystack (ambos normalizados).
+    - sin acentos, sin mayúsculas, tolera plural 's'.
+    - substring match (contains).
+    """
+    if not needle:
+        return False
+    hay = normalize_token(haystack or "")
+    for n in token_variants(needle):
+        if n and n in hay:
+            return True
+    return False
 
 # ---------- Excel ----------
 
@@ -154,8 +201,7 @@ def parse_grado(raw: str) -> Optional[int]:
     """
     if not raw:
         return None
-    s = raw.strip().lower()
-    s = s.replace('º', '°')
+    s = raw.strip().lower().replace('º', '°')
 
     m = re.search(r'([1-7])', s)
     if m:
@@ -201,16 +247,6 @@ def input_nonempty(msg: str) -> str:
 
 def input_optional(msg: str) -> str:
     return input(msg).strip()
-
-
-def input_int(msg: str) -> Optional[int]:
-    v = input(msg).strip()
-    if not v:
-        return None
-    try:
-        return int(v)
-    except Exception:
-        return None
 
 # ---------- Operaciones ----------
 
@@ -269,9 +305,28 @@ def exportar_csv():
     print(f"📄 Exportado: {out.resolve()}\n")
 
 
+def _mostrar_detalle(detalle: Dict[str, Any]) -> None:
+    print("\n— Detalles —")
+    for k in COLS:
+        print(f"{k}: {detalle.get(k) or '-'}")
+
+
+def _flujo_detalle_editar_borrar(id_sel: int, row_index: int) -> None:
+    detalle = get_item_by_row(EXCEL_FILE, row_index)
+    _mostrar_detalle(detalle)
+
+    print("\nAcciones: 1) Editar  2) Borrar  3) Volver")
+    op = input_optional("Elegí una opción (1-3): ").strip()
+    if op == "1":
+        editar(id_sel, row_index, detalle)
+    elif op == "2":
+        borrar(id_sel, row_index, detalle)
+    else:
+        return
+
+
 def buscar():
-    """Buscar por palabra en Título, Editorial o Materia.
-       Luego permite ver detalles y elegir Editar / Borrar / Volver."""
+    """Buscar por ID o por palabra en Título/Editorial/Materia (flexible sin acentos/plurales)."""
     ensure_book(EXCEL_FILE)
     data = read_all(EXCEL_FILE)
     if not data:
@@ -279,16 +334,27 @@ def buscar():
         return
 
     term = input_nonempty(
-        "Palabra a buscar (en Título/Editorial/Materia): ").lower()
+        "Buscar (ID o palabra en Título/Editorial/Materia): ").strip()
+
+    # Si es un número, buscamos por ID directamente
+    if term.isdigit():
+        id_sel = int(term)
+        row_index = find_row_by_id(EXCEL_FILE, id_sel)
+        if row_index is None:
+            print("ID no encontrado.\n")
+            return
+        _flujo_detalle_editar_borrar(id_sel, row_index)
+        return
+
+    # Si es texto, búsqueda flexible en Título/Editorial/Materia/Ciclo
     hits: List[Dict[str, Any]] = []
     for it in data:
-        hay = False
-        for campo in ("Título", "Editorial", "Materia"):
-            v = it.get(campo)
-            if v and term in str(v).lower():
-                hay = True
-                break
-        if hay:
+        if (
+            text_matches(str(it.get("Título", "")), term) or
+            text_matches(str(it.get("Editorial", "")), term) or
+            text_matches(str(it.get("Materia", "")), term) or
+            text_matches(str(it.get("Ciclo", "")), term)
+        ):
             hits.append(it)
 
     if not hits:
@@ -304,35 +370,19 @@ def buscar():
         "Ingresá el ID para ver detalles (o Enter para volver): ").strip()
     if not sel:
         return
-    try:
-        id_sel = int(sel)
-    except Exception:
+    if not sel.isdigit():
         print("ID inválido.\n")
         return
-
+    id_sel = int(sel)
     row_index = find_row_by_id(EXCEL_FILE, id_sel)
     if row_index is None:
         print("ID no encontrado.\n")
         return
-
-    detalle = get_item_by_row(EXCEL_FILE, row_index)
-    print("\n— Detalles —")
-    for k in COLS:
-        print(f"{k}: {detalle.get(k) or '-'}")
-
-    print("\nAcciones: 1) Editar  2) Borrar  3) Volver")
-    op = input_optional("Elegí una opción (1-3): ").strip()
-    if op == "1":
-        editar(id_sel, row_index, detalle)
-    elif op == "2":
-        borrar(id_sel, row_index, detalle)
-    else:
-        return
+    _flujo_detalle_editar_borrar(id_sel, row_index)
 
 
 def editar(id_sel: int, row_index: int, actual: Dict[str, Any]) -> None:
-    """Editar campos. Enter para mantener el valor actual.
-       Si cambia el grado, se recalcula normalizado y ciclo."""
+    """Editar campos. Enter = mantener. Recalcula ciclo si cambia el grado."""
     print("\n— Editar — (Enter = mantener)")
     t_nuevo = input_optional(
         f"Título [{actual['Título']}]: ") or actual['Título']
@@ -344,7 +394,6 @@ def editar(id_sel: int, row_index: int, actual: Dict[str, Any]) -> None:
     g_raw_actual = actual["Grado (ingresado)"] or ""
     g_nuevo_raw = input_optional(f"Grado [{g_raw_actual}]: ") or g_raw_actual
 
-    # Si el usuario cambió algo en grado, recalculamos
     g_num = parse_grado(g_nuevo_raw)
     while g_num is None:
         print("⚠️ No entendí el grado. Probá con 1°, 1er, 2do, 3ro, 4to, 5to, 6to o 7mo.")
@@ -384,7 +433,7 @@ def menu():
         print("===== Inventario (Título / Editorial / Materia / Grado) =====")
         print("1) Agregar")
         print("2) Listar")
-        print("3) Buscar (ver/editar/borrar)")
+        print("3) Buscar (por palabra o ID)")
         print("4) Exportar CSV")
         print("5) Salir")
         op = input("Opción (1-5): ").strip()
